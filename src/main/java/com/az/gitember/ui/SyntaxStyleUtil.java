@@ -62,7 +62,7 @@ public final class SyntaxStyleUtil {
             Map.entry("cfg", SyntaxConstants.SYNTAX_STYLE_INI),
             Map.entry("toml", SyntaxConstants.SYNTAX_STYLE_NONE),
             Map.entry("dart", SyntaxConstants.SYNTAX_STYLE_DART),
-            Map.entry("swift", SyntaxConstants.SYNTAX_STYLE_NONE),
+            Map.entry("swift", "text/swift"),
             Map.entry("tex", SyntaxConstants.SYNTAX_STYLE_LATEX),
             Map.entry("latex", SyntaxConstants.SYNTAX_STYLE_LATEX),
             Map.entry("dockerfile", SyntaxConstants.SYNTAX_STYLE_DOCKERFILE),

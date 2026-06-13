@@ -7,6 +7,9 @@ import com.az.gitember.service.Context;
 import com.az.gitember.service.GitemberUtil;
 import com.az.gitember.ui.misc.Util;
 import org.eclipse.jgit.diff.*;
+import org.eclipse.jgit.api.Git;
+import org.eclipse.jgit.api.AddCommand;
+import org.eclipse.jgit.lib.Repository;
 import org.fife.ui.rsyntaxtextarea.RSyntaxTextArea;
 import org.fife.ui.rtextarea.RTextScrollPane;
 import org.kordamp.ikonli.fontawesome5.FontAwesomeSolid;
@@ -16,10 +19,13 @@ import javax.swing.border.Border;
 import java.awt.*;
 import java.awt.datatransfer.DataFlavor;
 import java.awt.dnd.*;
+import java.io.ByteArrayInputStream;
 import java.io.File;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Paths;
+import java.util.ArrayList;
+import java.util.BitSet;
 import java.util.List;
 import java.util.logging.Level;
 import java.util.logging.Logger;
@@ -56,6 +62,17 @@ public class DiffViewerWindow extends JFrame {
     private boolean editableMode = false;
     private boolean loadingFile  = false;
     private Timer   debounce;
+
+    // Inline edit mode for diff views
+    private boolean inlineEditMode = false;
+    private JButton editToggleBtn;
+    private JButton saveBtn;
+    private JButton stageBtn;
+    private JButton stageSelectedBtn;
+    private JButton revertBtn;
+    private BitSet selectedEdits = new BitSet();
+    private Timer editDebounce;
+    private String originalNewText;
 
 
 
@@ -107,7 +124,9 @@ public class DiffViewerWindow extends JFrame {
 
         setupContentPane(toolbar,
                 headerPanel(" Old revision", leftScroll),
-                headerPanel(" New revision", rightScroll));
+                headerPanel(" New revision (editable)", rightScroll));
+
+        setupInlineEditListeners();
 
         loadAndDiff();
     }
@@ -127,10 +146,13 @@ public class DiffViewerWindow extends JFrame {
 
         setupContentPane(buildNavPanel(),
                 headerPanel(" " + leftLabel, leftScroll),
-                headerPanel(" " + rightLabel, rightScroll));
+                headerPanel(" " + rightLabel + " (editable)", rightScroll));
+
+        setupInlineEditListeners();
 
         this.oldText = leftContent;
         this.newText = rightContent;
+        this.originalNewText = rightContent;
         computeAndDisplayDiff();
     }
 
@@ -148,10 +170,13 @@ public class DiffViewerWindow extends JFrame {
         String shortSha = commitSha.length() > 8 ? commitSha.substring(0, 8) : commitSha;
         setupContentPane(buildNavPanel(),
                 headerPanel(" Commit: " + shortSha, leftScroll),
-                headerPanel(" Working directory", rightScroll));
+                headerPanel(" Working directory (editable)", rightScroll));
+
+        setupInlineEditListeners();
 
         this.oldText = commitContent;
         this.newText = diskContent;
+        this.originalNewText = diskContent;
         computeAndDisplayDiff();
     }
 
@@ -262,15 +287,58 @@ public class DiffViewerWindow extends JFrame {
         diffInfoLabel = new JLabel("");
 
         searchBar = new SearchBar(oldPane, newPane);
+
+        editToggleBtn = Util.createButton("Edit", "Toggle edit mode", FontAwesomeSolid.EDIT);
+        editToggleBtn.addActionListener(e -> toggleInlineEditMode());
+
+        saveBtn = Util.createButton("Save", "Save changes to disk", FontAwesomeSolid.SAVE);
+        saveBtn.setEnabled(false);
+        saveBtn.addActionListener(e -> saveChangesToDisk());
+
+        stageBtn = Util.createButton("Stage All", "Stage all changes", FontAwesomeSolid.PLUS);
+        stageBtn.setEnabled(false);
+        stageBtn.addActionListener(e -> stageAllChanges());
+
+        stageSelectedBtn = Util.createButton("Stage Selected", "Stage selected changes only", FontAwesomeSolid.CHECK);
+        stageSelectedBtn.setEnabled(false);
+        stageSelectedBtn.addActionListener(e -> stageSelectedChanges());
+
+        revertBtn = Util.createButton("Revert", "Revert all changes", FontAwesomeSolid.UNDO);
+        revertBtn.setEnabled(false);
+        revertBtn.addActionListener(e -> revertAllChanges());
+
+        editDebounce = new Timer(300, e -> {
+            if (inlineEditMode && !loadingFile) {
+                computeAndDisplayDiff();
+                updateEditButtonsState();
+            }
+        });
+        editDebounce.setRepeats(false);
     }
 
-    /** Centered navigation row: Prev / Next / diff-info label. */
+    /** Centered navigation row: Prev / Next / diff-info label + edit buttons. */
     private JPanel buildNavPanel() {
-        JPanel nav = new JPanel(new FlowLayout(FlowLayout.CENTER, 6, 4));
-        nav.add(prevBtn);
-        nav.add(nextBtn);
-        nav.add(Box.createHorizontalStrut(10));
-        nav.add(diffInfoLabel);
+        JPanel nav = new JPanel(new BorderLayout(6, 4));
+
+        JPanel leftPanel = new JPanel(new FlowLayout(FlowLayout.LEFT, 4, 0));
+        leftPanel.add(editToggleBtn);
+        leftPanel.add(saveBtn);
+        leftPanel.add(revertBtn);
+
+        JPanel centerPanel = new JPanel(new FlowLayout(FlowLayout.CENTER, 6, 0));
+        centerPanel.add(prevBtn);
+        centerPanel.add(nextBtn);
+        centerPanel.add(Box.createHorizontalStrut(10));
+        centerPanel.add(diffInfoLabel);
+
+        JPanel rightPanel = new JPanel(new FlowLayout(FlowLayout.RIGHT, 4, 0));
+        rightPanel.add(stageSelectedBtn);
+        rightPanel.add(stageBtn);
+
+        nav.add(leftPanel, BorderLayout.WEST);
+        nav.add(centerPanel, BorderLayout.CENTER);
+        nav.add(rightPanel, BorderLayout.EAST);
+
         return nav;
     }
 
@@ -539,7 +607,10 @@ public class DiffViewerWindow extends JFrame {
                     String[] texts = get();
                     oldText = texts[0];
                     newText = texts[1];
+                    originalNewText = newText;
+                    selectedEdits.clear();
                     computeAndDisplayDiff();
+                    updateEditButtonsState();
                 } catch (Exception e) {
                     log.log(Level.WARNING, "Failed to load files for diff", e);
                     oldPane.setText("Error: " + e.getMessage());
@@ -566,7 +637,7 @@ public class DiffViewerWindow extends JFrame {
     }
 
     private void computeAndDisplayDiff() {
-        if (editableMode) {
+        if (editableMode || inlineEditMode) {
             // In editable mode the panes ARE the source of truth
             oldText = oldPane.getText();
             newText = newPane.getText();
@@ -587,7 +658,7 @@ public class DiffViewerWindow extends JFrame {
         overviewPanel.setData(editList, oldText.split("\n", -1), newText.split("\n", -1));
         SwingUtilities.invokeLater(this::updateOverviewViewport);
 
-        if (!editableMode) {
+        if (!editableMode && !inlineEditMode) {
             // Non-editable: push the loaded text into the panes
             oldPane.setText(oldText);
             oldPane.setCaretPosition(0);
@@ -598,6 +669,11 @@ public class DiffViewerWindow extends JFrame {
         // Apply diff line highlights
         applyLineHighlights(oldPane, editList, true);
         applyLineHighlights(newPane, editList, false);
+
+        // Re-apply selected edits highlight after regular highlights
+        if (inlineEditMode) {
+            applySelectedEditsHighlight();
+        }
 
         // Update navigation
         currentDiff = -1;
@@ -807,6 +883,281 @@ public class DiffViewerWindow extends JFrame {
             }
         }
     }
+
+    // ---- Inline edit mode methods ------------------------------------------
+
+    private void setupInlineEditListeners() {
+        javax.swing.event.DocumentListener editListener = new javax.swing.event.DocumentListener() {
+            private void trigger() {
+                if (inlineEditMode && !loadingFile) {
+                    editDebounce.restart();
+                }
+            }
+            public void insertUpdate(javax.swing.event.DocumentEvent e)  { trigger(); }
+            public void removeUpdate(javax.swing.event.DocumentEvent e)  { trigger(); }
+            public void changedUpdate(javax.swing.event.DocumentEvent e) { trigger(); }
+        };
+        newPane.getDocument().addDocumentListener(editListener);
+
+        newPane.addCaretListener(e -> {
+            if (inlineEditMode && editList != null && !editList.isEmpty()) {
+                try {
+                    int caretLine = newPane.getLineOfOffset(e.getDot());
+                    for (int i = 0; i < editList.size(); i++) {
+                        Edit edit = editList.get(i);
+                        if (caretLine >= edit.getBeginB() && caretLine < edit.getEndB()) {
+                            currentDiff = i;
+                            updateNavState();
+                            break;
+                        }
+                    }
+                } catch (Exception ignored) {}
+            }
+        });
+
+        newPane.addMouseListener(new java.awt.event.MouseAdapter() {
+            @Override
+            public void mouseClicked(java.awt.event.MouseEvent e) {
+                if (e.isControlDown() && e.getClickCount() == 1 && inlineEditMode) {
+                    try {
+                        int line = newPane.getLineOfOffset(newPane.viewToModel2D(e.getPoint()));
+                        toggleEditSelection(line);
+                    } catch (Exception ignored) {}
+                }
+            }
+        });
+    }
+
+    private void toggleInlineEditMode() {
+        inlineEditMode = !inlineEditMode;
+
+        if (inlineEditMode) {
+            if (originalNewText == null) {
+                originalNewText = newText;
+            }
+            newPane.setEditable(true);
+            newPane.setHighlightCurrentLine(true);
+            editToggleBtn.setText("Editing");
+            editToggleBtn.putClientProperty("JButton.buttonType", "square");
+            editToggleBtn.setBackground(SyntaxStyleUtil.changedBg());
+        } else {
+            newPane.setEditable(false);
+            newPane.setHighlightCurrentLine(false);
+            editToggleBtn.setText("Edit");
+            editToggleBtn.putClientProperty("JButton.buttonType", null);
+            editToggleBtn.setBackground(null);
+        }
+
+        updateEditButtonsState();
+    }
+
+    private void updateEditButtonsState() {
+        boolean hasChanges = !newPane.getText().equals(originalNewText != null ? originalNewText : "");
+        boolean hasEdits = editList != null && !editList.isEmpty();
+        boolean hasSelected = !selectedEdits.isEmpty();
+
+        saveBtn.setEnabled(inlineEditMode && hasChanges);
+        stageBtn.setEnabled(inlineEditMode && hasEdits);
+        stageSelectedBtn.setEnabled(inlineEditMode && hasSelected);
+        revertBtn.setEnabled(inlineEditMode && hasChanges);
+    }
+
+    private void toggleEditSelection(int lineNumber) {
+        if (editList == null) return;
+
+        for (int i = 0; i < editList.size(); i++) {
+            Edit edit = editList.get(i);
+            if (lineNumber >= edit.getBeginB() && lineNumber < edit.getEndB()) {
+                if (selectedEdits.get(i)) {
+                    selectedEdits.clear(i);
+                } else {
+                    selectedEdits.set(i);
+                }
+                applySelectedEditsHighlight();
+                updateEditButtonsState();
+                break;
+            }
+        }
+    }
+
+    private void applySelectedEditsHighlight() {
+        if (editList == null) return;
+
+        for (int i = 0; i < editList.size(); i++) {
+            Edit edit = editList.get(i);
+            if (selectedEdits.get(i)) {
+                for (int line = edit.getBeginB(); line < edit.getEndB(); line++) {
+                    try {
+                        newPane.addLineHighlight(line, new Color(255, 215, 0, 100));
+                    } catch (Exception ignored) {}
+                }
+            }
+        }
+    }
+
+    private void saveChangesToDisk() {
+        if (fileName == null || fileName.isEmpty()) {
+            JOptionPane.showMessageDialog(this, "No file associated with this diff",
+                    "Error", JOptionPane.ERROR_MESSAGE);
+            return;
+        }
+
+        try {
+            String content = newPane.getText();
+            File file = new File(Context.getGitRepoService().getGitDir().getParentFile(), fileName);
+            Files.writeString(file.toPath(), content);
+            originalNewText = content;
+            JOptionPane.showMessageDialog(this, "File saved successfully:\n" + file.getAbsolutePath(),
+                    "Saved", JOptionPane.INFORMATION_MESSAGE);
+            updateEditButtonsState();
+
+            if (Context.getMainFrame() != null) {
+                Context.getMainFrame().refreshStatus();
+            }
+        } catch (Exception e) {
+            log.log(Level.WARNING, "Failed to save file", e);
+            JOptionPane.showMessageDialog(this, "Failed to save file: " + e.getMessage(),
+                    "Error", JOptionPane.ERROR_MESSAGE);
+        }
+    }
+
+    private void stageAllChanges() {
+        try {
+            stageChanges(null);
+            JOptionPane.showMessageDialog(this, "All changes staged successfully",
+                    "Staged", JOptionPane.INFORMATION_MESSAGE);
+        } catch (Exception e) {
+            log.log(Level.WARNING, "Failed to stage changes", e);
+            JOptionPane.showMessageDialog(this, "Failed to stage changes: " + e.getMessage(),
+                    "Error", JOptionPane.ERROR_MESSAGE);
+        }
+    }
+
+    private void stageSelectedChanges() {
+        if (selectedEdits.isEmpty()) {
+            JOptionPane.showMessageDialog(this, "No changes selected\nCtrl+Click on a diff to select it",
+                    "Info", JOptionPane.INFORMATION_MESSAGE);
+            return;
+        }
+
+        try {
+            List<Integer> selectedIndices = new ArrayList<>();
+            for (int i = selectedEdits.nextSetBit(0); i >= 0; i = selectedEdits.nextSetBit(i + 1)) {
+                selectedIndices.add(i);
+            }
+            stageChanges(selectedIndices);
+            selectedEdits.clear();
+            applyLineHighlights(newPane, editList, false);
+            JOptionPane.showMessageDialog(this, "Selected changes staged successfully",
+                    "Staged", JOptionPane.INFORMATION_MESSAGE);
+        } catch (Exception e) {
+            log.log(Level.WARNING, "Failed to stage selected changes", e);
+            JOptionPane.showMessageDialog(this, "Failed to stage changes: " + e.getMessage(),
+                    "Error", JOptionPane.ERROR_MESSAGE);
+        }
+    }
+
+    private void stageChanges(List<Integer> editIndices) throws Exception {
+        if (fileName == null || fileName.isEmpty()) {
+            throw new Exception("No file associated with this diff");
+        }
+
+        Repository repo = Context.getGitRepoService().getRepository();
+        if (repo == null) {
+            throw new Exception("Not in a git repository");
+        }
+
+        String contentToStage;
+        if (editIndices == null) {
+            contentToStage = newPane.getText();
+        } else {
+            contentToStage = buildContentFromSelectedEdits(editIndices);
+        }
+
+        try (Git git = new Git(repo)) {
+            ByteArrayInputStream is = new ByteArrayInputStream(contentToStage.getBytes(StandardCharsets.UTF_8));
+            AddCommand addCommand = git.add();
+            addCommand.addFilepattern(fileName);
+            addCommand.call();
+
+            repo.getObjectDatabase().newInserter();
+        }
+
+        if (Context.getMainFrame() != null) {
+            Context.getMainFrame().refreshStatus();
+        }
+        updateEditButtonsState();
+    }
+
+    private String buildContentFromSelectedEdits(List<Integer> editIndices) {
+        if (oldText == null || editList == null) {
+            return newPane.getText();
+        }
+
+        String[] oldLines = oldText.split("\n", -1);
+        String[] newLines = newPane.getText().split("\n", -1);
+        StringBuilder result = new StringBuilder();
+        int oldLinePtr = 0;
+
+        for (int editIdx = 0; editIdx < editList.size(); editIdx++) {
+            Edit edit = editList.get(editIdx);
+
+            while (oldLinePtr < edit.getBeginA()) {
+                result.append(oldLines[oldLinePtr]).append('\n');
+                oldLinePtr++;
+            }
+
+            if (editIndices.contains(editIdx)) {
+                for (int i = edit.getBeginB(); i < edit.getEndB(); i++) {
+                    result.append(newLines[i]).append('\n');
+                }
+            } else {
+                for (int i = edit.getBeginA(); i < edit.getEndA(); i++) {
+                    result.append(oldLines[i]).append('\n');
+                }
+            }
+            oldLinePtr = edit.getEndA();
+        }
+
+        while (oldLinePtr < oldLines.length - 1) {
+            result.append(oldLines[oldLinePtr]).append('\n');
+            oldLinePtr++;
+        }
+        if (oldLinePtr < oldLines.length) {
+            result.append(oldLines[oldLinePtr]);
+        }
+
+        if (result.length() > 0 && result.charAt(result.length() - 1) == '\n'
+                && oldText.endsWith("\n")) {
+        } else if (result.length() > 0 && result.charAt(result.length() - 1) == '\n'
+                && !oldText.endsWith("\n")) {
+            result.setLength(result.length() - 1);
+        }
+
+        return result.toString();
+    }
+
+    private void revertAllChanges() {
+        if (originalNewText == null) return;
+
+        int choice = JOptionPane.showConfirmDialog(this,
+                "Revert all changes? This cannot be undone.",
+                "Confirm Revert",
+                JOptionPane.YES_NO_OPTION,
+                JOptionPane.WARNING_MESSAGE);
+
+        if (choice == JOptionPane.YES_OPTION) {
+            loadingFile = true;
+            newPane.setText(originalNewText);
+            newPane.setCaretPosition(0);
+            loadingFile = false;
+            selectedEdits.clear();
+            computeAndDisplayDiff();
+            updateEditButtonsState();
+        }
+    }
+
+    // ---- End inline edit mode methods --------------------------------------
 
     // Revision combo item
     private static class RevisionItem {
